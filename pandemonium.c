@@ -9,13 +9,14 @@
 #include <errno.h>
 
 #define U64(c) UINT64_C(c)
-
+#define U32(c) UINT32_C(c)
 
 typedef unsigned int uint;
 typedef unsigned char uchar;
 
 static uint64_t splitmix_state = 0;
 static uint64_t xorshift_state = 1;
+
 
 void pandemonium_splitmix64_set_state(const uint64_t x)
 {
@@ -160,7 +161,7 @@ static inline void chacha20_block(uint32_t x[static restrict CHACHA20_STATE_SIZE
 
 void pandemonium_chacha20(Chacha20_ctx* restrict ctx, void* restrict out, const size_t out_size)
 {
-    if (ctx == NULL || out == NULL)
+    if (ctx == NULL || out == NULL || out_size == 0)
         return;
 
     uint32_t state[CHACHA20_STATE_SIZE] = {
@@ -177,28 +178,84 @@ void pandemonium_chacha20(Chacha20_ctx* restrict ctx, void* restrict out, const 
         ++(ctx->counter);
         state[12] = (uint32_t)(ctx->counter & UINT32_MAX);
         state[13] = (uint32_t)(ctx->counter >> 32);
-        memcpy((uint8_t*)out + i, x, CHACHA20_BLOCK_SIZE <= (out_size - i) ? CHACHA20_BLOCK_SIZE : (out_size - i));
+        memcpy((unsigned char*)out + i, x, CHACHA20_BLOCK_SIZE <= (out_size - i) ? CHACHA20_BLOCK_SIZE : (out_size - i));
     }
 }
 
 #define CHACHA20_GENSEED_ENTROPY_SIZE 256
 int pandemonium_chacha20_genseed(Chacha20_ctx* ctx)
 {
-    int ret = 1;
-
     if (ctx == NULL) return 1;
-    uint8_t* buf = malloc(CHACHA20_GENSEED_ENTROPY_SIZE);
-    if (NULL == buf) return 1;
-
+    unsigned char buf[CHACHA20_GENSEED_ENTROPY_SIZE];
     if (CHACHA20_GENSEED_ENTROPY_SIZE != getrandom(buf, CHACHA20_GENSEED_ENTROPY_SIZE, 0))
-        goto cleanup;
-    ret = pandemonium_sha256(ctx->key, buf, CHACHA20_GENSEED_ENTROPY_SIZE);
-
-cleanup:
-    free(buf);
-    return ret;
+        return 1;
+    if (pandemonium_sha256(ctx->key, buf, CHACHA20_GENSEED_ENTROPY_SIZE))
+        return 1;
+    return 0;
 }
 
+typedef struct RNG_ctx {
+    Chacha20_ctx chacha20_ctx;
+    unsigned char* buf;
+    size_t buf_index;
+    size_t buf_size;
+    int reseed; // 0 = no reseed, 1 = yes reseed
+} RNG_ctx;
+
+RNG_ctx* pandemonium_rng_create(const size_t buf_size, const int reseed)
+{
+    if (buf_size == 0) return NULL;
+
+    RNG_ctx* ctx = malloc(sizeof(RNG_ctx));
+    if (NULL == ctx) return NULL;
+
+    ctx->buf = malloc(buf_size);
+    if (NULL == ctx->buf) {
+        free(ctx);
+        return NULL;
+    }
+
+    if (pandemonium_chacha20_genseed(&(ctx->chacha20_ctx))) {
+        free(ctx->buf);
+        free(ctx);
+        return NULL;
+    }
+
+    ctx->chacha20_ctx.counter = 0;
+    ctx->chacha20_ctx.nonce = 0;
+    ctx->buf_index = 0;
+    ctx->buf_size = buf_size;
+    ctx->reseed = reseed;
+
+    return ctx;
+}
+
+void pandemonium_rng_destroy(RNG_ctx* ctx)
+{
+    if (NULL == ctx) return;
+    free(ctx->buf);
+    free(ctx);
+}
+
+unsigned char pandemonium_rng_next(RNG_ctx* ctx)
+{
+    static const uint32_t primes[8] = {
+        U32(0x797a8d73), U32(0x6cbc0503), U32(0x600f6d4f), U32(0x5376f6b3), 
+        U32(0x46f581eb), U32(0x3a8f05ad), U32(0x2e48edb1), U32(0x222b3e69)
+    };
+
+    assert(NULL != ctx);
+    if (ctx->buf_index >= ctx->buf_size) 
+        ctx->buf_index = 0;
+
+    if (ctx->buf_index == 0) {
+        if (ctx->reseed) 
+            for (int i = 0; i < 8; ++i)
+                ctx->chacha20_ctx.key[i] += primes[i];
+        pandemonium_chacha20(&(ctx->chacha20_ctx), ctx->buf, ctx->buf_size);
+    }
+    return ctx->buf[(ctx->buf_size)++];
+}
 
 /****************************************/
 // Macros for SHA functions
@@ -302,7 +359,7 @@ int pandemonium_sha256(uint32_t H[static restrict 8], const void* restrict buf, 
     if (length > (UINT64_MAX / 8)) return 1;
 
     uint64_t new_length;
-    uint32_t* M = sha256_parse_message((uint8_t*)buf, length, &new_length); // new_length is in bytes
+    uint32_t* M = sha256_parse_message((const uint8_t*)buf, length, &new_length); // new_length is in bytes
     if (M == NULL) return 1;
     new_length /= 4; // get new_length in terms of number of words (4 bytes each)
 
@@ -427,7 +484,7 @@ int pandemonium_sha512(uint64_t H[static restrict 8], const void* restrict buf, 
     if (length > (UINT64_MAX / 8)) return 1;
 
     uint64_t new_length;
-    uint64_t* M = sha512_parse_message((uint8_t*)buf, length, &new_length); // new_length is in bytes
+    uint64_t* M = sha512_parse_message((const uint8_t*)buf, length, &new_length); // new_length is in bytes
     if (M == NULL) return 1;
     new_length /= 8; // get new_length in terms of number of words (8 bytes each)
 
@@ -446,3 +503,96 @@ int pandemonium_sha512(uint64_t H[static restrict 8], const void* restrict buf, 
 }
 
 
+// /*******************************************************/
+// // SHA-64 - expiremental
+// /*******************************************************/
+//
+// #define SHA64_WORD_SIZE 8
+// #define SHA64_CSIG0(x) (ROTR(x, 2, SHA64_WORD_SIZE) ^ ROTR(x, 5, SHA64_WORD_SIZE) ^ ROTR(x, 7, SHA64_WORD_SIZE))
+// #define SHA64_CSIG1(x) (ROTR(x, 6, SHA64_WORD_SIZE) ^ ROTR(x, 3, SHA64_WORD_SIZE) ^ ROTR(x, 1, SHA64_WORD_SIZE))
+// #define SHA64_SIG0(x) (ROTR(x, 7, SHA64_WORD_SIZE) ^ ROTR(x, 2, SHA64_WORD_SIZE) ^ (x >> 3))
+// #define SHA64_SIG1(x) (ROTR(x, 1, SHA64_WORD_SIZE) ^ ROTR(x, 3, SHA64_WORD_SIZE) ^ (x >> 2))
+//
+// static const uint8_t SHA64_K[64] = {
+//     0x42, 0x71, 0xb5, 0xe9, 0x39, 0x59, 0x92, 0xab,
+//     0xd8, 0x12, 0x24, 0x55, 0x72, 0x80, 0x9b, 0xc1,
+//     0xe4, 0xef, 0x0f, 0x24, 0x2d, 0x4a, 0x5c, 0x76,
+//     0x98, 0xa8, 0xb0, 0xbf, 0xc6, 0xd5, 0x06, 0x14,
+//     0x27, 0x2e, 0x4d, 0x53, 0x65, 0x76, 0x81, 0x92,
+//     0xa2, 0xa8, 0xc2, 0xc7, 0xd1, 0xd6, 0xf4, 0x10,
+//     0x19, 0x1e, 0x27, 0x34, 0x39, 0x4e, 0x5b, 0x68,
+//     0x74, 0x78, 0x84, 0x8c, 0x90, 0xa4, 0xbe, 0xc6,
+// };
+//
+// // block is an array of length 16
+// static void sha64_process_block(const uint8_t block[static restrict 16], uint8_t H[static restrict 8])
+// {
+//     uint8_t W[64]; // message schedule
+//     uint8_t var[8]; // init working variables
+//
+//     for (uint i = 0; i < 8; ++i)
+//         var[i] = H[i];
+//
+//     for (uint t = 0; t < 16; t++) // first 16 words
+//         W[t] = block[t];
+//     for (uint t = 16; t < 64; t++) // compute remaining schedule
+//         W[t] = SHA64_SIG1(W[t-2]) + W[t-7] + SHA64_SIG0(W[t-15]) + W[t-16];
+//
+//     for (uint t = 0; t < 64; t++) {
+//         const uint8_t T1 = var[7] + SHA64_CSIG1(var[4]) + CH(var[4], var[5], var[6]) + SHA64_K[t] + W[t];
+//         const uint8_t T2 = SHA64_CSIG0(var[0]) + MAJ(var[0], var[1], var[2]);
+//         var[7] = var[6];
+//         var[6] = var[5];
+//         var[5] = var[4];
+//         var[4] = var[3] + T1;
+//         var[3] = var[2];
+//         var[2] = var[1];
+//         var[1] = var[0];
+//         var[0] = T1 + T2;
+//     }
+//
+//     // update hash values
+//     for (uint i = 0; i < 8; ++i)
+//         H[i] += var[i];
+// }
+//
+// // length is in bytes
+// static inline uint8_t* sha64_parse_message(const uint8_t* restrict M1, const uint64_t length, uint64_t* restrict new_length)
+// {
+//     *new_length = ((length + 8 + 16) / 16) * 16;
+//
+//     uint8_t* M2 = calloc(*new_length / sizeof(*M2), sizeof(*M2));
+//     if (M2 == NULL) return NULL;
+//
+//     M2[length] = 0x80; // append 1 bit
+//
+//     // append length
+//     uint64_t bit_length = (uint64_t)length * 8;
+//     for (uint i = 0; i < 8; i++)
+//         M2[*new_length - 1 - i] =
+//             (uint8_t)(bit_length >> (i * 8));
+//
+//     memcpy(M2, M1, length);
+//     return M2;
+// }
+//
+// int pandemonium_sha64(uint64_t* restrict H, const void* restrict buf, const uint64_t length)
+// {
+//     if (buf == NULL) return 1;
+//     if (length > (UINT64_MAX / 8)) return 1;
+//
+//     uint64_t new_length;
+//     uint8_t* M = sha64_parse_message((const uint8_t*)buf, length, &new_length); // new_length is in bytes
+//     if (M == NULL) return 1;
+//     new_length /= 8; // get new_length in terms of number of words (8 bytes each)
+//
+//     // init hash
+//     *H = U64(0x6abb3ca5519b1f5b);
+//
+//     for (uint64_t i = 0; i < new_length; i += 16)
+//         sha64_process_block(M + i, (uint8_t*)H);
+//
+//     free(M);
+//     M = NULL;
+//     return 0;
+// }

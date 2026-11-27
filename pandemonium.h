@@ -10,6 +10,8 @@ typedef struct Chacha20_ctx {
     uint64_t nonce;
 } Chacha20_ctx;
 
+typedef struct RNG_ctx RNG_ctx;
+
 void      pandemonium_splitmix64_set_state(const uint64_t x);
 uint64_t  pandemonium_splitmix64_next(void);
 uint64_t  pandemonium_splitmix64(const uint64_t x);
@@ -42,5 +44,7 @@ int pandemonium_sha256(uint32_t H[static restrict 8], const void* restrict buf, 
 
 // Returns 0 on success, writes the SHA-512 hash of buf[length] into H[8].
 int pandemonium_sha512(uint64_t H[static restrict 8], const void* restrict buf, const uint64_t length);
+
+// int pandemonium_sha64(uint64_t* restrict H, const void* restrict buf, const uint64_t length);
 
 #endif
